@@ -1,0 +1,136 @@
+# AI 模型中转站 - 前后端一体化部署
+# 服务器要求: 推荐 8H8G+ (含 Ollama 时建议 16G 内存或更多)
+#
+# 使用方式 (项目根目录执行):
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+# 或直接:
+#   bash deploy/install.sh
+
+services:
+  # ============ 前端 (Lovable 高端 UI) ============
+  relay-web:
+    image: relay-web:offline
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    container_name: relay-web
+    restart: always
+    environment:
+      - NODE_ENV=production
+      - PORT=8080
+      - HOST=0.0.0.0
+      - TZ=Asia/Shanghai
+    expose:
+      - "8080"
+    depends_on:
+      - new-api
+
+  # ============ 统一入口 Nginx ============
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: relay-gateway
+    restart: always
+    ports:
+      - "80:80"            # 用户端 (Cloudflare 回源到此)
+      - "9001:9001"        # 管理后台独立端口（仅放白名单 IP）
+    volumes:
+      - ./nginx/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./logs/nginx:/var/log/nginx
+    depends_on:
+      - relay-web
+      - new-api
+
+  # ============ 转发引擎 (new-api: 用户/Key/积分/渠道) ============
+  new-api:
+    image: calciumion/new-api:latest
+    container_name: new-api
+    restart: always
+    expose:
+      - "3000"
+    environment:
+      - SQL_DSN=newapi:${MYSQL_PASSWORD}@tcp(mysql:3306)/new-api
+      - REDIS_CONN_STRING=redis://redis:6379
+      - SESSION_SECRET=${SESSION_SECRET}
+      - CRYPTO_SECRET=${CRYPTO_SECRET}
+      - TZ=Asia/Shanghai
+      - SYNC_FREQUENCY=60
+      - BATCH_UPDATE_ENABLED=true
+      - BATCH_UPDATE_INTERVAL=5
+      - LOG_CLEAN_ENABLED=true
+      - LOG_CLEAN_KEEP_DAYS=30
+      - STREAMING_TIMEOUT=300
+      - MEMORY_CACHE_ENABLED=true
+    volumes:
+      - ./data/new-api:/data
+      - ./logs/new-api:/app/logs
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:3000/api/status | grep -o '\"success\":true'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ============ MySQL ============
+  mysql:
+    image: mysql:8.0
+    container_name: new-api-mysql
+    restart: always
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
+      - MYSQL_DATABASE=new-api
+      - MYSQL_USER=newapi
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - TZ=Asia/Shanghai
+    command: >
+      --default-authentication-plugin=mysql_native_password
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --max_connections=1000
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ============ Redis ============
+  redis:
+    image: redis:7-alpine
+    container_name: new-api-redis
+    restart: always
+    command: redis-server --save 60 1 --maxmemory 1gb --maxmemory-policy allkeys-lru
+    volumes:
+      - ./data/redis:/data
+
+  # ============ Ollama 本地模型 ============
+  # 启动后在管理后台 -> 渠道 -> 添加渠道 -> Ollama
+  # BaseURL 填: http://ollama:11434  （容器内网地址）
+  # 拉模型示例: docker exec -it relay-ollama ollama pull qwen2.5:14b
+  ollama:
+    image: ollama/ollama:latest
+    container_name: relay-ollama
+    restart: always
+    expose:
+      - "11434"
+    volumes:
+      - ./data/ollama:/root/.ollama
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_KEEP_ALIVE=24h
+    # GPU 用户取消下面注释（需先装 nvidia-container-toolkit）
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+networks:
+  default:
+    name: relay-net
